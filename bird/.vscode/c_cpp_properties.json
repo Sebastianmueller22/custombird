@@ -1,0 +1,14 @@
+{
+    "configurations": [
+      {
+        "name": "Custom",
+        "compilerPath": "/bin/gcc",
+        "includePath": ["${workspaceFolder}/**"],
+        "cStandard": "c17",
+        "cppStandard": "c++17",
+        "intelliSenseMode": "gcc-x64"
+      }
+    ],
+    "version": 4
+  }
+  
