@@ -146,7 +146,7 @@ static inline int rip_same_rte(struct rip_rte *a, struct rip_rte *b)
 { return a->metric == b->metric && a->tag == b->tag && ipa_equal(a->next_hop, b->next_hop); }
 
 /**
- * rip_valid_rte - Validate a RIP route entry
+ * did_rte_come_from_valid_interface - Validate a RIP route entry
  * @rt: Pointer to a RIP route entry
  *
  * Checks if the given RIP route entry is valid by ensuring that the
@@ -155,7 +155,7 @@ static inline int rip_same_rte(struct rip_rte *a, struct rip_rte *b)
  *
  * @return 1 if the route entry is valid, 0 otherwise.
  */
-static inline int rip_valid_rte(struct rip_rte *rt)
+static inline int did_rte_come_from_valid_interface(struct rip_rte *rt)
 { return rt->from->associated_interface != NULL; }
 
 struct rip_iface_adata {
@@ -223,11 +223,11 @@ rip_announce_rte(struct rip_proto *p, struct rip_entry *en)
       en->n.addr, rt ? "present" : "null");
 
   
-  TRACE(D_EVENTS, "Route %s valid according to rip_valid_rte",
-      rt && rip_valid_rte(rt) ? "is" : "is not");
+  TRACE(D_EVENTS, "Route %s valid according to did_rte_come_from_valid_interface",
+      rt && did_rte_come_from_valid_interface(rt) ? "is" : "is not");
 
   /* Find first valid route entry from the list */
-  while (rt && !rip_valid_rte(rt)) {
+  while (rt && !did_rte_come_from_valid_interface(rt)) {
     TRACE(D_EVENTS, "We are looping loie");
     rt = rt->next;
   }
@@ -255,7 +255,7 @@ rip_announce_rte(struct rip_proto *p, struct rip_entry *en)
 
       /* Iterate through all valid routes up to ECMP limit */
       for (rt = en->routes; rt && (num < p->ecmp); rt = rt->next) {
-        if (!rip_valid_rte(rt))
+        if (!did_rte_come_from_valid_interface(rt))
           continue;
 
         /* Allocate and initialize new next hop entry */
@@ -572,11 +572,14 @@ int handle_direct_knowledge_bit(struct rip_proto *p, struct rip_entry *en, struc
 int handle_route_update_based_on_tag(struct rip_proto *p, struct rip_entry *en, struct rip_rte * new){
   int changed = 0;
   // new infinity bit coming in0
-  if (new->tag & RIP_TAG_INFINITY_BIT) {
-    // no direct knowledge yet
-    if (!en->tag & RIP_TAG_DIRECT_KNOWLEDGE_BIT && !en->tag & RIP_TAG_INFINITY_BIT) {
-      changed = handle_infinity_bit(p, en, new);
-    }
+  //TODO: jump in here only if the old entry does NOT yet have an infinity bit
+  TRACE(D_EVENTS, "old entry has tag: tag=0x%04x", en->tag);
+  if ((new->tag & RIP_TAG_INFINITY_BIT) && !(en->tag & RIP_TAG_INFINITY_BIT)) {
+    TRACE(D_EVENTS, "New infinity bit received for %N", en->n.addr);
+    // no direct knowledge yet and its new
+    TRACE(D_EVENTS, "old entry has tag: tag=0x%04x", en->tag);
+    TRACE(D_EVENTS, "New infinity bit received for %N, marking as stale", en->n.addr);
+    changed = handle_infinity_bit(p, en, new);
   }
   // new direct knowledge bit coming in
   if (new->tag & RIP_TAG_DIRECT_KNOWLEDGE_BIT) {
@@ -614,7 +617,6 @@ rip_update_rte(struct rip_proto *p, net_addr *n, struct rip_rte *new) {
   if (!(en->tag & RIP_TAG_INFINITY_BIT) && !(en->tag & RIP_TAG_DIRECT_KNOWLEDGE_BIT)) {
 
   TRACE(D_EVENTS, "Processing regular route update for %N", n);
-    //TODO: why does this not go in here????
 
     /* If the new route is better, remove all current routes */
     if (en->routes && new->metric < en->routes->metric) {
@@ -651,7 +653,7 @@ rip_update_rte(struct rip_proto *p, net_addr *n, struct rip_rte *new) {
   }
 
   /* Announce change if on relevant position (the first or any for ECMP) */
-  if (changed && (rp == &en->routes || p->ecmp)) {
+  if (changed && (rp == &en->routes || p->ecmp) && !(en->tag & RIP_TAG_INFINITY_BIT)) {
     TRACE(D_EVENTS, "Announcing route change for %N (first route or ECMP enabled)", n);
     rip_announce_rte(p, en);
   }
@@ -1511,16 +1513,13 @@ loop:
       /* Checking received routes for timeout and for dead neighbors */
       for (rp = &en->routes; rt = *rp; /* rp = &rt->next */) {
         // Remove route if invalid or expired
-        if (!rip_valid_rte(rt) || (rt->expires <= now_)) {
+        if (!did_rte_come_from_valid_interface(rt) || (rt->expires <= now_)) {
           TRACE(D_EVENTS, "Rte invalid, removing and setting infinity bit for next hop %I", rt->next_hop);
           //TODO: This just removes, then announces it to the base. If I just set the bit here, it would never reach the neighbors.
           rip_remove_rte(p, rp);
           changed = 1;
           continue;
         }
-        // I guess the question is, if the rtes are invalid from an interface, they get removed here. But how would neighbors
-        // get this information? This should be an infinity bit triggering event, because the routes that go via this
-        // interface need to be marked invalid explicitly and with a triggered update instead of silently deleted...
         next = MIN(next, rt->expires); // Update next timer interval
         rp = &rt->next;
       }
@@ -1537,16 +1536,20 @@ loop:
         rip_announce_rte(p, en);
         goto loop;
       }
-
+      TRACE(D_EVENTS, "We arrived here, checking if entry is stale. Stale state is %I", en->valid);
       /* Checking stale entries for garbage collection timeout */
       if (en->valid == RIP_ENTRY_STALE) {
         // Calculate expiration time for stale entry
         expires = en->changed + cf->max_garbage_time;
+        TRACE(D_EVENTS, "Last changed at %t", en->changed);
+        TRACE(D_EVENTS, "Entry is stale, expires in %t", expires);
+        TRACE(D_EVENTS, "Now is %t", now_);
 
         if (expires <= now_) {
           en->valid = 0; // Entry expired, mark as invalid
           /*remove all routes, otherwise the en is not removed. We propagated the infinity bit for the duration of the
            RIP_ENTRY_STALE state */
+          TRACE(D_EVENTS, "Removing all routes for entry %I", en);
           while (en->routes)
             rip_remove_rte(p, &en->routes);
         } else
@@ -1555,7 +1558,9 @@ loop:
 
       /* Remove empty nodes */
       if (!en->valid && !en->routes) {
+        TRACE(D_EVENTS, "Removing invalid entry");
         FIB_ITERATE_PUT(&fit);
+        rip_announce_rte(p, en);
         fib_delete(&p->internal_routing_table, en);
         goto loop;
       }
